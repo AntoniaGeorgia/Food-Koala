@@ -1,0 +1,103 @@
+pipeline {
+    agent any
+
+    environment {
+        DOCKER_USER = 'YOUR_DOCKERHUB_USER'
+        DOCKER_PASSWORD = credentials("docker_password")
+        IMAGE_NAME = 'food-koala-service'
+        IMAGE_TAG = "v2.0.${env.BUILD_NUMBER}"
+    }
+
+    stages {
+        stage('Build') {
+            steps {
+                echo '=== Compilam aplicatia ==='
+                sh 'chmod +x gradlew'
+                sh './gradlew assemble'
+            }
+        }
+
+        stage('Test') {
+            steps {
+                echo '=== Rulam Unit Tests ==='
+                sh './gradlew test jacocoTestReport'
+            }
+        }
+
+        stage('Version') {
+            steps {
+                echo "=== Versiunea curenta: ${IMAGE_TAG} ==="
+            }
+        }
+
+        stage('Docker Build') {
+            steps {
+                echo '=== Construim imaginea Docker ==='
+                sh "docker build -t ${DOCKER_USER}/${IMAGE_NAME}:${IMAGE_TAG} ."
+            }
+        }
+
+        stage('Push') {
+            steps {
+                echo '=== Urcam imaginea pe Docker Hub ==='
+                sh 'echo $DOCKER_PASSWORD | docker login -u $DOCKER_USER --password-stdin'
+                sh "docker push ${DOCKER_USER}/${IMAGE_NAME}:${IMAGE_TAG}"
+            }
+        }
+
+        stage('Deploy') {
+            steps {
+                echo '=== Deploy DOAR la aplicatie si mongo ==='
+                sh """
+                    export APP_IMAGE=${DOCKER_USER}/${IMAGE_NAME}:${IMAGE_TAG}
+                    docker compose stop prod-eng mongo
+                    docker compose rm -f prod-eng mongo
+                    docker compose up -d prod-eng mongo
+                """
+                sleep time: 20, unit: 'SECONDS'
+            }
+        }
+
+        stage('Integration Tests') {
+            steps {
+                echo '=== Rulam testele de integrare ==='
+                sh './gradlew test'
+            }
+        }
+
+        stage('Tag') {
+            steps {
+                echo '=== Cream un tag pe GitHub ==='
+                script {
+                    withCredentials([string(credentialsId: 'github_token', variable: 'GIT_TOKEN')]) {
+                        sh """
+                            git config user.email "jenkins@foodkoala.com"
+                            git config user.name "Jenkins CI"
+                            git tag -a ${IMAGE_TAG} -m "Release ${IMAGE_TAG}"
+                            git push https://${GIT_TOKEN}@github.com/AntoniaGeorgia/food-koala.git ${IMAGE_TAG}
+                        """
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            echo '=== Publicam rapoartele ==='
+            junit 'build/test-results/**/*.xml'
+            
+            publishHTML(target: [
+                allowMissing: true,
+                alwaysLinkToLastBuild: true,
+                keepAll: true,
+                reportDir: 'build/reports/tests/test',
+                reportFiles: 'index.html',
+                reportName: 'HTML Test Report'
+            ])
+            
+            // La final oprim doar aplicatia de test, nu ne mai atingem de Jenkins!
+            sh 'docker compose stop prod-eng mongo'
+        }
+    }
+}
